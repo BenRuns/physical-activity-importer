@@ -480,9 +480,19 @@ export default class PhysicalActivityImporter extends Plugin {
 
     let created = 0;
     let existing = 0;
+    // A note's path depends on its date in the computer's time zone, so after
+    // travelling, an activity can map to a different path than its existing
+    // note. Matching on id finds the note wherever it is.
+    const ids = this.importedActivityIds();
 
     await Promise.all(
       activities.map(async (activity) => {
+        const id = Number(activity.id);
+        if (ids.has(id)) {
+          existing++;
+          return;
+        }
+        ids.add(id);
         if (await this.activitySerializer.serialize(activity)) {
           created++;
         } else {

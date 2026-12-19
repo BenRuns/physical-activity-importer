@@ -487,6 +487,33 @@ describe("PhysicalActivityImporter", () => {
       expect(isImported(1761377401)).toBe(false);
     });
 
+    test("doesn't write a second note for an activity filed under another date", async () => {
+      // Imported in one time zone, re-imported in another: same id, other folder.
+      const app = plugin.app as unknown as {
+        vault: { getMarkdownFiles: jest.Mock };
+        metadataCache: { getFileCache: jest.Mock };
+      };
+      const old = garminActivity("2026-11-14T16:00:00Z");
+      app.vault.getMarkdownFiles.mockReturnValue([
+        { path: "phys-act/2026-11-14/x.md" },
+      ]);
+      app.metadataCache.getFileCache.mockReturnValue({
+        frontmatter: { id: old.id },
+      });
+      garminReturns({
+        activities: [old, garminActivity("2026-11-15T16:00:00Z")],
+        errors: [],
+      });
+
+      await plugin.importNewActivities();
+
+      expect(plugin.activitySerializer.serialize).toHaveBeenCalledTimes(1);
+      expect(Notice).toHaveBeenCalledWith(
+        "🏃 1 new activities created, 1 already existing.",
+        expect.any(Number),
+      );
+    });
+
     test("asks for an API key first", async () => {
       await plugin.setGarminApiKeyName(null);
 
