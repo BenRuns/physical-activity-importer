@@ -38,6 +38,10 @@ export const App = jest.fn().mockImplementation(() => ({
     create: jest.fn(),
     getAbstractFileByPath: jest.fn(),
     createFolder: jest.fn(),
+    getMarkdownFiles: jest.fn().mockReturnValue([]),
+  },
+  metadataCache: {
+    getFileCache: jest.fn().mockReturnValue(null),
   },
 }));
 
@@ -47,6 +51,7 @@ export const Vault = jest.fn().mockImplementation(() => ({
   create: jest.fn(),
   getAbstractFileByPath: jest.fn(),
   createFolder: jest.fn(),
+  getMarkdownFiles: jest.fn().mockReturnValue([]),
 }));
 
 export const Notice = jest.fn();

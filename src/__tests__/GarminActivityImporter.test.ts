@@ -1,5 +1,10 @@
 import { zipSync } from "fflate";
-import { BATCH_SIZE, GarminActivityImporter } from "../GarminActivityImporter";
+import {
+  BATCH_SIZE,
+  GarminActivityImporter,
+  GarminImportStopped,
+} from "../GarminActivityImporter";
+import { GarminRateLimitError } from "../GarminApi";
 import type { GarminApi } from "../GarminApi";
 import { RUN, START, buildFitFile } from "./fitFiles";
 
@@ -186,6 +191,47 @@ describe("GarminActivityImporter", () => {
       [5, count, count],
     ]);
     expect(activities).toHaveLength(count);
+  });
+
+  it("skips activities that already have notes", async () => {
+    garminApi.searchActivities.mockResolvedValue([
+      summary(2, "2026-10-25 07:30:00"),
+      summary(1, "2026-10-24 18:00:00"),
+    ]);
+    const imported = Date.parse("2026-10-24T18:00:00Z") / 1000;
+
+    const { skipped } = await new GarminActivityImporter(
+      garminApi as unknown as GarminApi,
+      0,
+      undefined,
+      (start) => start === imported,
+    ).importLatestActivities();
+
+    expect(garminApi.downloadActivity.mock.calls).toEqual([[2]]);
+    expect(skipped).toBe(1);
+  });
+
+  it("stops when Garmin keeps limiting requests, handing over what's done", async () => {
+    garminApi.searchActivities.mockResolvedValue([
+      summary(3, "2026-10-26 06:00:00"),
+      summary(2, "2026-10-25 07:30:00"),
+      summary(1, "2026-10-24 18:00:00"),
+    ]);
+    garminApi.downloadActivity.mockImplementation((id: number) =>
+      id === 2
+        ? Promise.reject(new GarminRateLimitError())
+        : Promise.resolve(zippedFitFile(id)),
+    );
+    const handed: number[] = [];
+
+    await expect(
+      importer(0).importLatestActivities((batch) => {
+        handed.push(batch.activities.length);
+        return Promise.resolve();
+      }),
+    ).rejects.toEqual(new GarminImportStopped({ done: 1, total: 3 }));
+    expect(handed).toEqual([1]);
+    expect(garminApi.downloadActivity.mock.calls).toEqual([[1], [2]]);
   });
 
   it("reports activities that fail and imports the rest", async () => {

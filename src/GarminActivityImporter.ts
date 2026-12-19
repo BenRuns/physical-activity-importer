@@ -1,7 +1,11 @@
 import type { Activity } from "./Activity";
 import type { CalorieProfile } from "./Calories";
 import { type FitImportResult, FitImporter } from "./FitImporter";
-import type { GarminActivitySummary, GarminApi } from "./GarminApi";
+import {
+  type GarminActivitySummary,
+  type GarminApi,
+  GarminRateLimitError,
+} from "./GarminApi";
 
 const PER_PAGE = 50;
 // With no previous import, only the latest activities, like the Strava sync.
@@ -11,6 +15,20 @@ const MAX_PAGES = 400;
 // Activities are downloaded oldest first and handed over this many at a
 // time, so a long import saves its progress as it goes.
 export const BATCH_SIZE = 50;
+
+export interface GarminImportResult extends FitImportResult {
+  // Activities left out because they already have notes.
+  skipped: number;
+}
+
+// Thrown when Garmin is still limiting requests after every retry. Batches
+// before it have been handed over, so the import can carry on later.
+export class GarminImportStopped extends GarminRateLimitError {
+  constructor(readonly progress: ImportProgress) {
+    super();
+    this.name = "GarminImportStopped";
+  }
+}
 
 export interface ImportProgress {
   done: number;
@@ -56,15 +74,20 @@ export class GarminActivityImporter {
   private garminApi: GarminApi;
   private lastActivityTimestamp?: number;
   private profile?: CalorieProfile;
+  private isImported: (startSeconds: number) => boolean;
 
+  // `isImported` says whether an activity starting at that time (in seconds)
+  // already has a note, so it isn't downloaded again.
   constructor(
     garminApi: GarminApi,
     lastActivityTimestamp?: number,
     profile?: CalorieProfile,
+    isImported: (startSeconds: number) => boolean = () => false,
   ) {
     this.garminApi = garminApi;
     this.lastActivityTimestamp = lastActivityTimestamp;
     this.profile = profile;
+    this.isImported = isImported;
   }
 
   // Every activity since the last import, oldest first, however many there
@@ -72,8 +95,8 @@ export class GarminActivityImporter {
   // it's downloaded; the result still holds them all.
   async importLatestActivities(
     onBatch?: BatchHandler,
-  ): Promise<FitImportResult> {
-    const summaries = oldestFirst(
+  ): Promise<GarminImportResult> {
+    const found = oldestFirst(
       this.lastActivityTimestamp === undefined
         ? await this.garminApi.searchActivities({
             start: 0,
@@ -81,8 +104,18 @@ export class GarminActivityImporter {
           })
         : await this.activitiesSince(this.lastActivityTimestamp),
     );
+    // Downloads are what Garmin limits, so skip activities already imported:
+    // re-running an import that stopped part-way picks up where it left off.
+    const summaries = found.filter((summary) => {
+      const start = startSeconds(summary);
+      return start === undefined || !this.isImported(start);
+    });
 
-    const result: FitImportResult = { activities: [], errors: [] };
+    const result: GarminImportResult = {
+      activities: [],
+      errors: [],
+      skipped: found.length - summaries.length,
+    };
     let batch: FitImportResult = { activities: [], errors: [] };
 
     // One at a time, to go easy on Garmin's servers.
@@ -100,6 +133,12 @@ export class GarminActivityImporter {
         );
         batch.errors.push(...errors);
       } catch (error) {
+        if (error instanceof GarminRateLimitError) {
+          // Hand over what's done, then stop: every request now would fail.
+          const progress = { done: index, total: summaries.length };
+          await onBatch?.(batch, progress);
+          throw new GarminImportStopped(progress);
+        }
         batch.errors.push({
           file: name,
           message: error instanceof Error ? error.message : String(error),

@@ -51,6 +51,14 @@ export class GarminApiError extends Error {
   }
 }
 
+// Garmin still limiting requests after every retry: no point going on now.
+export class GarminRateLimitError extends GarminApiError {
+  constructor() {
+    super("Garmin is limiting requests right now. Try again later.");
+    this.name = "GarminRateLimitError";
+  }
+}
+
 // The `exp` claim of a JWT, in seconds since the epoch. The signature isn't
 // checked: the token is only ever sent back to Garmin.
 export const jwtExpiration = (token: string): number => {
@@ -137,9 +145,7 @@ export class GarminApi {
         return this.checked(response);
       }
       if (attempt >= RATE_LIMIT_WAITS_SECONDS.length) {
-        throw new GarminApiError(
-          "Garmin is limiting requests right now. Try again later.",
-        );
+        throw new GarminRateLimitError();
       }
       const seconds = Math.min(
         retryAfterSeconds(response.headers) ??

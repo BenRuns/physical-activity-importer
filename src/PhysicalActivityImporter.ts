@@ -6,7 +6,10 @@ import { OLD_DEFAULT_TEMPLATES } from "./ActivityRenderer";
 import { ActivitySerializer } from "./ActivitySerializer";
 import { FileSelector } from "./FileSelector";
 import { FitImporter } from "./FitImporter";
-import { GarminActivityImporter } from "./GarminActivityImporter";
+import {
+  GarminActivityImporter,
+  GarminImportStopped,
+} from "./GarminActivityImporter";
 import { GarminApi, GarminApiError } from "./GarminApi";
 import { ReimportModal } from "./ReimportModal";
 import {
@@ -223,10 +226,12 @@ export default class PhysicalActivityImporter extends Plugin {
       let created = 0;
       let existing = 0;
       let failed = 0;
-      const { errors } = await new GarminActivityImporter(
+      const importedIds = this.importedActivityIds();
+      const { errors, skipped } = await new GarminActivityImporter(
         this.garminApi,
         since ?? this.settings.sync.lastGarminActivityTimestamp,
         calorieProfile(this.settings.calories),
+        (start) => importedIds.has(start),
       ).importLatestActivities(async (batch, { done, total }) => {
         const counts = await this.writeActivities(batch.activities);
         created += counts.created;
@@ -251,7 +256,7 @@ export default class PhysicalActivityImporter extends Plugin {
         }
       });
 
-      this.createdNotice(created, existing, since === undefined);
+      this.createdNotice(created, existing + skipped, since === undefined);
       if (errors.length > 0) {
         console.error("Garmin activities that could not be imported:", errors);
         new Notice(
@@ -262,6 +267,14 @@ export default class PhysicalActivityImporter extends Plugin {
 
       await this.saveSettings();
     } catch (error) {
+      if (error instanceof GarminImportStopped) {
+        await this.saveSettings();
+        new Notice(
+          `🛑 Garmin is limiting requests, so the import stopped after ${error.progress.done} of ${error.progress.total} activities. Run it again later: it carries on from there.`,
+          ERROR_NOTICE_DURATION,
+        );
+        return;
+      }
       console.error("Unexpected error during Garmin import:", error);
       new Notice(
         error instanceof GarminApiError
@@ -440,6 +453,21 @@ export default class PhysicalActivityImporter extends Plugin {
   private async serializeActivities(newLabel: boolean) {
     const { created, existing } = await this.writeActivities(this.activities);
     this.createdNotice(created, existing, newLabel);
+  }
+
+  // Activity ids (for Garmin and FIT, the start time in seconds) of every
+  // note that has one, so imports can skip what's already there.
+  private importedActivityIds(): Set<number> {
+    const ids = new Set<number>();
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      const id = Number(
+        this.app.metadataCache.getFileCache(file)?.frontmatter?.id,
+      );
+      if (Number.isFinite(id)) {
+        ids.add(id);
+      }
+    }
+    return ids;
   }
 
   // Writes a note for each activity that doesn't have one yet.

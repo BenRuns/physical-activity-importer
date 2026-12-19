@@ -10,7 +10,10 @@ import {
 } from "obsidian";
 import { ActivityImporter } from "../ActivityImporter";
 import { DEFAULT_TEMPLATE, OLD_DEFAULT_TEMPLATES } from "../ActivityRenderer";
-import { GarminActivityImporter } from "../GarminActivityImporter";
+import {
+  GarminActivityImporter,
+  GarminImportStopped,
+} from "../GarminActivityImporter";
 import { GarminApiError } from "../GarminApi";
 import PhysicalActivityImporter from "../PhysicalActivityImporter";
 import { RUN, buildFitFile, steadyRecords } from "./fitFiles";
@@ -40,9 +43,11 @@ const garminReturns = (...batches: Batch[]) =>
     return {
       activities: batches.flatMap((b) => b.activities),
       errors: batches.flatMap((b) => b.errors),
+      skipped: 0,
     };
   });
 jest.mock("../GarminActivityImporter", () => ({
+  ...jest.requireActual("../GarminActivityImporter"),
   GarminActivityImporter: jest.fn().mockImplementation(() => ({
     importLatestActivities: mockGarminImport,
   })),
@@ -330,6 +335,7 @@ describe("PhysicalActivityImporter", () => {
         plugin.garminApi,
         SINCE,
         undefined, // no calorie profile set
+        expect.any(Function),
       );
       expect(plugin.settings.sync.lastGarminActivityTimestamp).toBe(
         SINCE + 86400 * 60,
@@ -433,6 +439,52 @@ describe("PhysicalActivityImporter", () => {
         "🏃 3 new activities created.",
         expect.any(Number),
       );
+    });
+
+    test("stops when Garmin keeps limiting requests, keeping what's done", async () => {
+      plugin.settings.sync.lastGarminActivityTimestamp = 100;
+      mockGarminImport.mockImplementation(async (onBatch?: OnBatch) => {
+        await onBatch?.(
+          { activities: [garminActivity("2026-10-24T07:30:00Z")], errors: [] },
+          { done: 1, total: 3 },
+        );
+        throw new GarminImportStopped({ done: 1, total: 3 });
+      });
+
+      await plugin.importNewActivities();
+
+      expect(plugin.settings.sync.lastGarminActivityTimestamp).toBe(
+        Date.parse("2026-10-24T07:30:00Z") / 1000,
+      );
+      expect(Notice).toHaveBeenCalledWith(
+        "🛑 Garmin is limiting requests, so the import stopped after 1 of 3 activities. Run it again later: it carries on from there.",
+        expect.any(Number),
+      );
+    });
+
+    test("tells the importer which activities already have notes", async () => {
+      const files = [{ path: "a.md" }, { path: "b.md" }, { path: "c.md" }];
+      const app = plugin.app as unknown as {
+        vault: { getMarkdownFiles: jest.Mock };
+        metadataCache: { getFileCache: jest.Mock };
+      };
+      app.vault.getMarkdownFiles.mockReturnValue(files);
+      app.metadataCache.getFileCache.mockImplementation(
+        (file: { path: string }) =>
+          file.path === "a.md"
+            ? { frontmatter: { id: 1761377400 } }
+            : file.path === "b.md"
+              ? { frontmatter: { name: "No id" } }
+              : null,
+      );
+      garminReturns({ activities: [], errors: [] });
+
+      await plugin.importNewActivities();
+
+      const isImported = (GarminActivityImporter as unknown as jest.Mock).mock
+        .lastCall[3] as (start: number) => boolean;
+      expect(isImported(1761377400)).toBe(true);
+      expect(isImported(1761377401)).toBe(false);
     });
 
     test("asks for an API key first", async () => {
