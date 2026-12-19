@@ -134,14 +134,62 @@ describe("GarminApi", () => {
     });
   });
 
-  it("reports Garmin limiting requests", async () => {
-    mockRequestUrl
-      .mockResolvedValueOnce(tokenResponse())
-      .mockResolvedValueOnce({ status: 429, text: "" });
+  describe("when Garmin limits requests", () => {
+    const limited = (headers: Record<string, string> = {}) => ({
+      status: 429,
+      text: "",
+      headers,
+    });
+    let waits: number[];
+    let notified: number[];
 
-    await expect(
-      garminApi.searchActivities({ start: 0, limit: 1 }),
-    ).rejects.toThrow("Garmin is limiting requests right now");
+    beforeEach(() => {
+      waits = [];
+      notified = [];
+      garminApi = new GarminApi(() => apiKey, {
+        sleep: (ms) => {
+          waits.push(ms / 1000);
+          return Promise.resolve();
+        },
+        onRateLimited: (seconds) => notified.push(seconds),
+      });
+    });
+
+    it("waits and tries again", async () => {
+      mockRequestUrl
+        .mockResolvedValueOnce(tokenResponse())
+        .mockResolvedValueOnce(limited())
+        .mockResolvedValueOnce({ status: 200, text: "[]", json: [] });
+
+      await expect(
+        garminApi.searchActivities({ start: 0, limit: 1 }),
+      ).resolves.toEqual([]);
+      expect(waits).toEqual([60]);
+      expect(notified).toEqual([60]);
+    });
+
+    it("waits as long as Retry-After says, up to 10 minutes", async () => {
+      mockRequestUrl
+        .mockResolvedValueOnce(tokenResponse())
+        .mockResolvedValueOnce(limited({ "retry-after": "15" }))
+        .mockResolvedValueOnce(limited({ "Retry-After": "3600" }))
+        .mockResolvedValueOnce({ status: 200, text: "[]", json: [] });
+
+      await garminApi.searchActivities({ start: 0, limit: 1 });
+
+      expect(waits).toEqual([15, 600]);
+    });
+
+    it("gives up after three waits", async () => {
+      mockRequestUrl
+        .mockResolvedValueOnce(tokenResponse())
+        .mockResolvedValue(limited());
+
+      await expect(
+        garminApi.searchActivities({ start: 0, limit: 1 }),
+      ).rejects.toThrow("Garmin is limiting requests right now");
+      expect(waits).toEqual([60, 120, 240]);
+    });
   });
 
   it("downloads an activity's original file", async () => {

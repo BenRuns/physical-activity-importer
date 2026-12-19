@@ -6,8 +6,23 @@ import type { GarminActivitySummary, GarminApi } from "./GarminApi";
 const PER_PAGE = 50;
 // With no previous import, only the latest activities, like the Strava sync.
 const FIRST_IMPORT_COUNT = 30;
-// Stop after this many pages (500 activities) in one import.
-const MAX_PAGES = 10;
+// A guard against a search that never ends: 20,000 activities.
+const MAX_PAGES = 400;
+// Activities are downloaded oldest first and handed over this many at a
+// time, so a long import saves its progress as it goes.
+export const BATCH_SIZE = 50;
+
+export interface ImportProgress {
+  done: number;
+  total: number;
+}
+
+// Called after each batch is downloaded, with that batch's activities and
+// errors. A long import can then save notes and progress batch by batch.
+export type BatchHandler = (
+  batch: FitImportResult,
+  progress: ImportProgress,
+) => Promise<void>;
 
 export const garminActivityUrl = (activityId: number) =>
   `https://connect.garmin.com/modern/activity/${activityId}`;
@@ -20,6 +35,20 @@ const startSeconds = (summary: GarminActivitySummary): number | undefined => {
   const time = Date.parse(`${summary.startTimeGMT.replace(" ", "T")}Z`);
   return Number.isNaN(time) ? undefined : time / 1000;
 };
+
+// Garmin lists newest first. Importing oldest first means an import that
+// stops part-way has everything up to a point, and can carry on from there.
+const oldestFirst = (
+  summaries: GarminActivitySummary[],
+): GarminActivitySummary[] =>
+  summaries
+    .map((summary, index) => ({ summary, index, start: startSeconds(summary) }))
+    .sort(
+      (a, b) =>
+        (a.start ?? Number.POSITIVE_INFINITY) -
+          (b.start ?? Number.POSITIVE_INFINITY) || b.index - a.index,
+    )
+    .map(({ summary }) => summary);
 
 // Imports activities from Garmin Connect by downloading each one's original
 // FIT file, so they come out the same as importing the FIT files by hand.
@@ -38,19 +67,26 @@ export class GarminActivityImporter {
     this.profile = profile;
   }
 
-  async importLatestActivities(): Promise<FitImportResult> {
-    const summaries =
+  // Every activity since the last import, oldest first, however many there
+  // are. With `onBatch`, each batch of BATCH_SIZE is handed over as soon as
+  // it's downloaded; the result still holds them all.
+  async importLatestActivities(
+    onBatch?: BatchHandler,
+  ): Promise<FitImportResult> {
+    const summaries = oldestFirst(
       this.lastActivityTimestamp === undefined
         ? await this.garminApi.searchActivities({
             start: 0,
             limit: FIRST_IMPORT_COUNT,
           })
-        : await this.activitiesSince(this.lastActivityTimestamp);
+        : await this.activitiesSince(this.lastActivityTimestamp),
+    );
 
     const result: FitImportResult = { activities: [], errors: [] };
+    let batch: FitImportResult = { activities: [], errors: [] };
 
     // One at a time, to go easy on Garmin's servers.
-    for (const summary of summaries) {
+    for (const [index, summary] of summaries.entries()) {
       const name = `Garmin activity ${summary.activityId}`;
       try {
         const data = await this.garminApi.downloadActivity(summary.activityId);
@@ -59,15 +95,23 @@ export class GarminActivityImporter {
           this.profile,
         ).import();
 
-        result.activities.push(
+        batch.activities.push(
           ...activities.map((activity) => this.withSummary(activity, summary)),
         );
-        result.errors.push(...errors);
+        batch.errors.push(...errors);
       } catch (error) {
-        result.errors.push({
+        batch.errors.push({
           file: name,
           message: error instanceof Error ? error.message : String(error),
         });
+      }
+
+      const done = index + 1;
+      if (done % BATCH_SIZE === 0 || done === summaries.length) {
+        result.activities.push(...batch.activities);
+        result.errors.push(...batch.errors);
+        await onBatch?.(batch, { done, total: summaries.length });
+        batch = { activities: [], errors: [] };
       }
     }
 
