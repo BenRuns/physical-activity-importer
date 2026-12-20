@@ -1,5 +1,5 @@
 import * as Handlebars from "handlebars";
-import { DateTime } from "luxon";
+import { DateTime, FixedOffsetZone } from "luxon";
 import { stringifyYaml } from "obsidian";
 import type { Activity, Lap } from "./Activity";
 import type { DistanceUnit } from "./Settings";
@@ -304,9 +304,13 @@ export class ActivityRenderer {
   }
 
   render(activity: Activity) {
-    const start_date = DateTime.fromJSDate(
-      new Date(activity.start_date),
-    ).toFormat(this.dateFormat);
+    // In the time zone where the activity was recorded, if known, else the computer's.
+    const start_date = DateTime.fromJSDate(new Date(activity.start_date), {
+      zone:
+        activity.utc_offset === undefined
+          ? undefined
+          : FixedOffsetZone.instance(activity.utc_offset / 60),
+    }).toFormat(this.dateFormat);
 
     const laps = activity.laps?.map((lap) => ({ ...lap, type: lapType(lap) }));
 

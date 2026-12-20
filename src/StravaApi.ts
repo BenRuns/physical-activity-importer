@@ -25,6 +25,7 @@ export interface StravaLap {
 export interface StravaActivity {
   id: number;
   start_date: string;
+  utc_offset?: number; // seconds
   name: string;
   sport_type: string;
   description?: string;

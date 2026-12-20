@@ -150,6 +150,7 @@ export const sessionToActivity = (
     // in for one. Importing the same file again finds the same note.
     id: Math.floor(start.getTime() / 1000),
     start_date: start,
+    utc_offset: offsetSeconds,
     name: activityName(start, type, offsetSeconds),
     sport_type: type,
     description: "",

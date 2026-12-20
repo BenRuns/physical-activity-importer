@@ -30,6 +30,10 @@ export interface Lap {
 export interface Activity {
   id: number;
   start_date: Date;
+  // Offset from UTC where the activity was recorded, in seconds, if known.
+  // Dates in folder and file names use it, so they don't change with the
+  // computer's time zone (e.g. when importing while travelling).
+  utc_offset?: number;
   name: string;
   sport_type: string;
   description: string;

@@ -10,6 +10,33 @@ const TOKEN_PATH =
 // Get a new token this long before the current one expires.
 const TOKEN_REFRESH_WINDOW_SECONDS = 60;
 
+// When Garmin limits requests (HTTP 429), wait and try again: as long as its
+// Retry-After header says, or else these many seconds, then give up.
+const RATE_LIMIT_WAITS_SECONDS = [60, 120, 240];
+// Never wait longer than this for one retry, whatever Retry-After says.
+const MAX_RATE_LIMIT_WAIT_SECONDS = 600;
+
+export interface GarminApiOptions {
+  // Waits `ms` milliseconds; replaced in tests.
+  sleep?: (ms: number) => Promise<void>;
+  // Called before waiting out a rate limit, e.g. to tell the user.
+  onRateLimited?: (seconds: number) => void;
+}
+
+const defaultSleep = (ms: number) =>
+  new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+
+// Retry-After in seconds, if Garmin sent one as a number.
+const retryAfterSeconds = (
+  headers: Record<string, string> | undefined,
+): number | undefined => {
+  const value = headers?.["retry-after"] ?? headers?.["Retry-After"];
+  const seconds = Number(value);
+  return value !== undefined && Number.isFinite(seconds) && seconds > 0
+    ? seconds
+    : undefined;
+};
+
 export interface GarminActivitySummary {
   activityId: number;
   activityName?: string;
@@ -21,6 +48,14 @@ export class GarminApiError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "GarminApiError";
+  }
+}
+
+// Garmin still limiting requests after every retry: no point going on now.
+export class GarminRateLimitError extends GarminApiError {
+  constructor() {
+    super("Garmin is limiting requests right now. Try again later.");
+    this.name = "GarminRateLimitError";
   }
 }
 
@@ -43,9 +78,13 @@ export const jwtExpiration = (token: string): number => {
 export class GarminApi {
   private getApiKey: () => string | null;
   private token?: { value: string; expiresAt: number };
+  private sleep: (ms: number) => Promise<void>;
+  private onRateLimited?: (seconds: number) => void;
 
-  constructor(getApiKey: () => string | null) {
+  constructor(getApiKey: () => string | null, options: GarminApiOptions = {}) {
     this.getApiKey = getApiKey;
+    this.sleep = options.sleep ?? defaultSleep;
+    this.onRateLimited = options.onRateLimited;
   }
 
   isAuthenticated(): boolean {
@@ -92,20 +131,33 @@ export class GarminApi {
   }
 
   private async get(path: string, accept = "application/json") {
-    const response = await requestUrl({
-      url: `${BASE_URL}${path}`,
-      headers: {
-        Accept: accept,
-        Authorization: `Bearer ${await this.accessToken()}`,
-      },
-      throw: false,
-    });
+    for (let attempt = 0; ; attempt++) {
+      const response = await requestUrl({
+        url: `${BASE_URL}${path}`,
+        headers: {
+          Accept: accept,
+          Authorization: `Bearer ${await this.accessToken()}`,
+        },
+        throw: false,
+      });
 
-    if (response.status === 429) {
-      throw new GarminApiError(
-        "Garmin is limiting requests right now. Try again later.",
+      if (response.status !== 429) {
+        return this.checked(response);
+      }
+      if (attempt >= RATE_LIMIT_WAITS_SECONDS.length) {
+        throw new GarminRateLimitError();
+      }
+      const seconds = Math.min(
+        retryAfterSeconds(response.headers) ??
+          RATE_LIMIT_WAITS_SECONDS[attempt],
+        MAX_RATE_LIMIT_WAIT_SECONDS,
       );
+      this.onRateLimited?.(seconds);
+      await this.sleep(seconds * 1000);
     }
+  }
+
+  private checked<T extends { status: number }>(response: T): T {
     if (response.status >= 400) {
       throw new GarminApiError(
         `Garmin request failed (HTTP ${response.status})`,

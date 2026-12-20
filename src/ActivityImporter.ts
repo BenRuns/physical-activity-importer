@@ -79,6 +79,7 @@ export class ActivityImporter {
     return {
       id: stravaActivity.id,
       start_date: new Date(stravaActivity.start_date),
+      utc_offset: stravaActivity.utc_offset,
       name: stravaActivity.name,
       sport_type: stravaActivity.sport_type,
       description: stravaActivity.description || "",

@@ -6,7 +6,10 @@ import { OLD_DEFAULT_TEMPLATES } from "./ActivityRenderer";
 import { ActivitySerializer } from "./ActivitySerializer";
 import { FileSelector } from "./FileSelector";
 import { FitImporter } from "./FitImporter";
-import { GarminActivityImporter } from "./GarminActivityImporter";
+import {
+  GarminActivityImporter,
+  GarminImportStopped,
+} from "./GarminActivityImporter";
 import { GarminApi, GarminApiError } from "./GarminApi";
 import { ReimportModal } from "./ReimportModal";
 import {
@@ -49,7 +52,13 @@ export default class PhysicalActivityImporter extends Plugin {
 
     this.settingsTab = new SettingsTab(this.app, this);
     this.stravaApi = new StravaApi(this.settings.authentication);
-    this.garminApi = new GarminApi(() => this.getGarminApiKey());
+    this.garminApi = new GarminApi(() => this.getGarminApiKey(), {
+      onRateLimited: (seconds) =>
+        new Notice(
+          `⏳ Garmin is limiting requests. Waiting ${Math.ceil(seconds / 60)} min, then carrying on...`,
+          SUCCESS_NOTICE_DURATION,
+        ),
+    });
     this.fileSelector = new FileSelector(".csv");
     this.fitFileSelector = new FileSelector(".fit,.zip");
     this.activitySerializer = new ActivitySerializer(this.app, this.settings);
@@ -212,32 +221,60 @@ export default class PhysicalActivityImporter extends Plugin {
     try {
       this.importingNotice("Garmin", since);
 
-      const { activities, errors } = await new GarminActivityImporter(
+      // Notes and progress are saved after every batch, oldest first, so a
+      // long import that stops part-way carries on from there next time.
+      let created = 0;
+      let existing = 0;
+      let failed = 0;
+      const importedIds = this.importedActivityIds();
+      const { errors, skipped } = await new GarminActivityImporter(
         this.garminApi,
         since ?? this.settings.sync.lastGarminActivityTimestamp,
         calorieProfile(this.settings.calories),
-      ).importLatestActivities();
-      this.activities = activities;
+        (start) => importedIds.has(start),
+      ).importLatestActivities(async (batch, { done, total }) => {
+        const counts = await this.writeActivities(batch.activities);
+        created += counts.created;
+        existing += counts.existing;
+        failed += batch.errors.length;
 
-      await this.serializeActivities(since === undefined);
+        // Only move on while every activity so far has imported, so failed
+        // ones are tried again next time.
+        if (failed === 0 && batch.activities.length > 0) {
+          this.settings.sync.lastGarminActivityTimestamp = this.newestStart(
+            batch.activities,
+            this.settings.sync.lastGarminActivityTimestamp,
+          );
+        }
+        await this.saveSettings();
 
-      // Only move on once every activity has imported, so failed ones are
-      // tried again next time.
+        if (done < total) {
+          new Notice(
+            `🔄 Imported ${done} of ${total} activities from Garmin...`,
+            SUCCESS_NOTICE_DURATION,
+          );
+        }
+      });
+
+      this.createdNotice(created, existing + skipped, since === undefined);
       if (errors.length > 0) {
         console.error("Garmin activities that could not be imported:", errors);
         new Notice(
           `🛑 ${errors.length} Garmin activities could not be imported and will be tried again next time. Check the console for details.`,
           ERROR_NOTICE_DURATION,
         );
-      } else if (activities.length > 0) {
-        this.settings.sync.lastGarminActivityTimestamp = this.newestStart(
-          activities,
-          this.settings.sync.lastGarminActivityTimestamp,
-        );
       }
 
       await this.saveSettings();
     } catch (error) {
+      if (error instanceof GarminImportStopped) {
+        await this.saveSettings();
+        new Notice(
+          `🛑 Garmin is limiting requests, so the import stopped after ${error.progress.done} of ${error.progress.total} activities. Run it again later: it carries on from there.`,
+          ERROR_NOTICE_DURATION,
+        );
+        return;
+      }
       console.error("Unexpected error during Garmin import:", error);
       new Notice(
         error instanceof GarminApiError
@@ -414,27 +451,64 @@ export default class PhysicalActivityImporter extends Plugin {
   }
 
   private async serializeActivities(newLabel: boolean) {
+    const { created, existing } = await this.writeActivities(this.activities);
+    this.createdNotice(created, existing, newLabel);
+  }
+
+  // Activity ids (for Garmin and FIT, the start time in seconds) of every
+  // note that has one, so imports can skip what's already there.
+  private importedActivityIds(): Set<number> {
+    const ids = new Set<number>();
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      const id = Number(
+        this.app.metadataCache.getFileCache(file)?.frontmatter?.id,
+      );
+      if (Number.isFinite(id)) {
+        ids.add(id);
+      }
+    }
+    return ids;
+  }
+
+  // Writes a note for each activity that doesn't have one yet.
+  private async writeActivities(
+    activities: Activity[],
+  ): Promise<{ created: number; existing: number }> {
     if (addCalorieProperties(this.settings)) {
       await this.saveSettings();
     }
 
-    let createdCount = 0;
-    let updatedCount = 0;
+    let created = 0;
+    let existing = 0;
+    // A note's path depends on its date in the computer's time zone, so after
+    // travelling, an activity can map to a different path than its existing
+    // note. Matching on id finds the note wherever it is.
+    const ids = this.importedActivityIds();
 
     await Promise.all(
-      this.activities.map(async (activity) => {
+      activities.map(async (activity) => {
+        const id = Number(activity.id);
+        if (ids.has(id)) {
+          existing++;
+          return;
+        }
+        ids.add(id);
         if (await this.activitySerializer.serialize(activity)) {
-          createdCount++;
+          created++;
         } else {
-          updatedCount++;
+          existing++;
         }
       }),
     );
 
-    let message = `🏃 ${createdCount} ${newLabel ? "new " : ""}activities created`;
+    return { created, existing };
+  }
 
-    if (updatedCount > 0) {
-      message += `, ${updatedCount} already existing`;
+  private createdNotice(created: number, existing: number, newLabel: boolean) {
+    let message = `🏃 ${created} ${newLabel ? "new " : ""}activities created`;
+
+    if (existing > 0) {
+      message += `, ${existing} already existing`;
     }
 
     new Notice(`${message}.`, SUCCESS_NOTICE_DURATION);
