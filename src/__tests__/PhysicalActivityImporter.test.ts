@@ -5,6 +5,8 @@ import {
   App,
   Notice,
   type PluginManifest,
+  TFile,
+  TFolder,
   Vault,
   requireApiVersion,
 } from "obsidian";
@@ -15,10 +17,26 @@ import {
   GarminImportStopped,
 } from "../GarminActivityImporter";
 import { GarminApiError } from "../GarminApi";
-import PhysicalActivityImporter from "../PhysicalActivityImporter";
+import PhysicalActivityImporter, {
+  syncRootFolder,
+} from "../PhysicalActivityImporter";
 import { RUN, buildFitFile, steadyRecords } from "./fitFiles";
 
 jest.mock("obsidian");
+
+// A note, or a folder of notes and folders, as the vault hands them out
+const note = (path: string) =>
+  Object.assign(new TFile(), { path, extension: path.split(".").pop() });
+const folder = (path: string, children: unknown[]) =>
+  Object.assign(new TFolder(), { path, children });
+
+// Puts these folders in the vault, by path
+const vaultHas = (app: unknown, ...folders: { path: string }[]) =>
+  (
+    app as { vault: { getAbstractFileByPath: jest.Mock } }
+  ).vault.getAbstractFileByPath.mockImplementation((path: string) =>
+    folders.find((f) => f.path === path),
+  );
 
 const mockGarminImport = jest.fn();
 
@@ -463,17 +481,25 @@ describe("PhysicalActivityImporter", () => {
     });
 
     test("tells the importer which activities already have notes", async () => {
-      const files = [{ path: "a.md" }, { path: "b.md" }, { path: "c.md" }];
       const app = plugin.app as unknown as {
-        vault: { getMarkdownFiles: jest.Mock };
         metadataCache: { getFileCache: jest.Mock };
       };
-      app.vault.getMarkdownFiles.mockReturnValue(files);
+      const root = "physical-activities";
+      vaultHas(
+        app,
+        folder(root, [
+          folder(`${root}/2025-10-25`, [
+            note(`${root}/2025-10-25/a.md`),
+            note(`${root}/2025-10-25/b.md`),
+          ]),
+          note(`${root}/c.md`),
+        ]),
+      );
       app.metadataCache.getFileCache.mockImplementation(
         (file: { path: string }) =>
-          file.path === "a.md"
+          file.path.endsWith("/a.md")
             ? { frontmatter: { id: 1761377400 } }
-            : file.path === "b.md"
+            : file.path.endsWith("/b.md")
               ? { frontmatter: { name: "No id" } }
               : null,
       );
@@ -490,13 +516,17 @@ describe("PhysicalActivityImporter", () => {
     test("doesn't write a second note for an activity filed under another date", async () => {
       // Imported in one time zone, re-imported in another: same id, other folder.
       const app = plugin.app as unknown as {
-        vault: { getMarkdownFiles: jest.Mock };
         metadataCache: { getFileCache: jest.Mock };
       };
       const old = garminActivity("2026-11-14T16:00:00Z");
-      app.vault.getMarkdownFiles.mockReturnValue([
-        { path: "phys-act/2026-11-14/x.md" },
-      ]);
+      vaultHas(
+        app,
+        folder("physical-activities", [
+          folder("physical-activities/2026-11-14", [
+            note("physical-activities/2026-11-14/x.md"),
+          ]),
+        ]),
+      );
       app.metadataCache.getFileCache.mockReturnValue({
         frontmatter: { id: old.id },
       });
@@ -512,6 +542,26 @@ describe("PhysicalActivityImporter", () => {
         "🏃 1 new activities created, 1 already existing.",
         expect.any(Number),
       );
+    });
+
+    test("only looks for existing notes in the sync folder", async () => {
+      const app = plugin.app as unknown as {
+        vault: { getMarkdownFiles: jest.Mock };
+        metadataCache: { getFileCache: jest.Mock };
+      };
+      const elsewhere = note("Journal/today.md");
+      const pdf = note("physical-activities/route.pdf");
+      vaultHas(
+        app,
+        folder("physical-activities", [pdf]),
+        folder("Journal", [elsewhere]),
+      );
+      garminReturns({ activities: [], errors: [] });
+
+      await plugin.importNewActivities();
+
+      expect(app.vault.getMarkdownFiles).not.toHaveBeenCalled();
+      expect(app.metadataCache.getFileCache).not.toHaveBeenCalled();
     });
 
     test("asks for an API key first", async () => {
@@ -766,5 +816,20 @@ describe("PhysicalActivityImporter", () => {
 
       expect(plugin.settings.activity.template).toBe("# {{name}}");
     });
+  });
+});
+
+describe("syncRootFolder", () => {
+  test.each([
+    ["physical-activities/{{start_date}}", "physical-activities"],
+    ["Sport/Runs/{{start_date}}/{{name}}", "Sport/Runs"],
+    ["Sport/runs-{{start_date}}", "Sport"],
+    ["/Workouts/", "Workouts"],
+    ["Workouts", "Workouts"],
+    ["{{start_date}}", ""],
+    ["runs-{{start_date}}", ""],
+    ["", ""],
+  ])("%p is under %p", (template, root) => {
+    expect(syncRootFolder(template)).toBe(root);
   });
 });
