@@ -1,4 +1,12 @@
-import { Notice, Plugin, requireApiVersion } from "obsidian";
+import {
+  Notice,
+  Plugin,
+  type TAbstractFile,
+  TFile,
+  TFolder,
+  normalizePath,
+  requireApiVersion,
+} from "obsidian";
 import { ActivitiesCSVImporter, CSVImportError } from "./ActivitiesCSVImporter";
 import type { Activity } from "./Activity";
 import { ActivityImporter } from "./ActivityImporter";
@@ -455,18 +463,31 @@ export default class PhysicalActivityImporter extends Plugin {
     this.createdNotice(created, existing, newLabel);
   }
 
-  // Activity ids (for Garmin and FIT, the start time in seconds) of every
-  // note that has one, so imports can skip what's already there.
+  // Activity ids (for Garmin and FIT, the start time in seconds) of the notes
+  // in the sync folder, so imports can skip what's already there. Only the
+  // sync folder is looked at, never the rest of the vault: a note moved out
+  // of it isn't found, and its activity is imported again.
   private importedActivityIds(): Set<number> {
     const ids = new Set<number>();
-    for (const file of this.app.vault.getMarkdownFiles()) {
-      const id = Number(
-        this.app.metadataCache.getFileCache(file)?.frontmatter?.id,
-      );
-      if (Number.isFinite(id)) {
-        ids.add(id);
-      }
+    const root = syncRootFolder(this.settings.sync.folder);
+    const folder = root && this.app.vault.getAbstractFileByPath(root);
+    if (!(folder instanceof TFolder)) {
+      return ids;
     }
+
+    const visit = (child: TAbstractFile) => {
+      if (child instanceof TFolder) {
+        child.children.forEach(visit);
+      } else if (child instanceof TFile && child.extension === "md") {
+        const id = Number(
+          this.app.metadataCache.getFileCache(child)?.frontmatter?.id,
+        );
+        if (Number.isFinite(id)) {
+          ids.add(id);
+        }
+      }
+    };
+    folder.children.forEach(visit);
     return ids;
   }
 
@@ -513,4 +534,18 @@ export default class PhysicalActivityImporter extends Plugin {
 
     new Notice(`${message}.`, SUCCESS_NOTICE_DURATION);
   }
+}
+
+// The fixed part of the folder template, before its first placeholder:
+// "physical-activities/{{start_date}}" gives "physical-activities". Every
+// imported note is somewhere under it. Empty when the template starts with
+// a placeholder, as then notes can be anywhere in the vault.
+export function syncRootFolder(template: string): string {
+  const placeholder = template.indexOf("{{");
+  const fixed =
+    placeholder === -1
+      ? template
+      : template.slice(0, template.lastIndexOf("/", placeholder) + 1);
+  const trimmed = fixed.replace(/^\/+|\/+$/g, "");
+  return trimmed ? normalizePath(trimmed) : "";
 }
