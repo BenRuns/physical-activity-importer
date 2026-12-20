@@ -1,6 +1,6 @@
 {
   "name": "physical-activity-importer",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Import your workouts and activities as notes. Sync from Garmin Connect or Strava, or import FIT files from Garmin, COROS, Wahoo, Polar, Suunto and other devices.",
   "main": "main.js",
   "scripts": {
